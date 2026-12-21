@@ -35,13 +35,13 @@
       radial-gradient(circle at 88% 4%, rgba(255,255,255,.4) 0 64px, transparent 65px),
       linear-gradient(180deg,var(--bg1),var(--bg2));
     min-height:100vh; min-height:100dvh;
-    padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));
+    padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px),var(--vv-bottom,0px));
   }
   button{font-family:inherit; cursor:pointer; min-height:2.25rem}
   button:focus-visible{outline:3px solid var(--gold); outline-offset:2px}
   .layout{
     width:100%; margin:0 auto; padding:12px;
-    height:100vh; height:calc(100dvh - max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+    height:100vh; height:calc(100dvh - max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px),var(--vv-bottom,0px)));
     display:grid; grid-template-columns:minmax(0,1fr) 304px; gap:14px; align-items:stretch;
   }
   .game-shell{
@@ -372,7 +372,7 @@
   body.expanded .game-shell{
     position:fixed; inset:0; z-index:60; height:100vh; height:100dvh;
     border-radius:0; border:0; padding:8px 10px;
-    padding-bottom:max(8px,env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));
+    padding-bottom:max(8px,env(safe-area-inset-bottom,0px),var(--bottom-padding,0px),var(--vv-bottom,0px));
   }
   body.expanded .stage{flex:1; width:auto; aspect-ratio:auto; min-height:0}
 
@@ -709,7 +709,7 @@
   @media (max-width:900px), (orientation:landscape) and (max-height:540px){
     html,body{height:100%; overflow:hidden}
     body{padding-bottom:0}
-    .layout{display:block; padding:0; height:100vh; height:100dvh}
+    .layout{display:block; padding:0; height:100vh; height:calc(100dvh - var(--vv-bottom,0px))}
     .game-shell{
       position:relative; height:100%; padding:0;
       border:0; border-radius:0; box-shadow:none;
@@ -763,7 +763,7 @@
       display:none; gap:12px; align-content:start;
       overflow-y:auto; overscroll-behavior:contain;
       -webkit-overflow-scrolling:touch;
-      padding:12px 12px calc(18px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+      padding:12px 12px calc(18px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px),var(--vv-bottom,0px)));
       background:linear-gradient(180deg,#22335e,#0e1834 72%);
     }
     body.info-open aside{display:grid; animation:infoIn .28s ease}
@@ -830,9 +830,56 @@
     body.info-open aside{animation:none}
   }
 
+
+  /* narrow phones (~360px): stamps + Lv/HP + 情報 must share the first HUD row */
+  @media (max-width:430px){
+    .hud{font-size:11.5px; gap:5px 6px; padding-left:7px; padding-right:7px}
+    .stamps{gap:3px}
+    .stamp{width:12px; height:12px}
+    .stamp svg{width:9px; height:9px}
+    #ossanHud{white-space:nowrap}
+    .hud-btn{padding:4px 8px}
+  }
 </style>
 </head>
 <body data-mode="title">
+<script>
+/* Some Android phones report 100dvh as the full screen height including
+   the strip hidden behind the navigation bar, while safe-area-inset-bottom
+   stays 0 there -- the dialogue window, battle windows and touch buttons
+   then slide under the bar and get cut off. Measure the difference between
+   a 100dvh probe and the visual viewport's visible height, expose it as
+   --vv-bottom, and let the layout subtract it so the whole game fits in
+   the area the player can actually see. */
+(function(){
+  var probe=document.createElement("div");
+  probe.setAttribute("aria-hidden","true");
+  probe.style.cssText="position:fixed;left:0;top:0;width:1px;height:100vh;height:100dvh;visibility:hidden;pointer-events:none";
+  document.body.appendChild(probe);
+  var last=-1;
+  function measure(){
+    var vv=window.visualViewport;
+    if(!vv||vv.scale>1.01) return;
+    var inset=Math.round(probe.offsetHeight-vv.height-vv.offsetTop);
+    if(inset<0) inset=0;
+    if(inset>200) inset=200;
+    if(inset===last) return;
+    last=inset;
+    document.documentElement.style.setProperty("--vv-bottom",inset+"px");
+  }
+  measure();
+  if(window.visualViewport){
+    window.visualViewport.addEventListener("resize",measure);
+    window.visualViewport.addEventListener("scroll",measure);
+  }
+  window.addEventListener("resize",measure);
+  window.addEventListener("orientationchange",function(){
+    setTimeout(measure,120); setTimeout(measure,400);
+  });
+  setTimeout(measure,250);
+  setTimeout(measure,1000);
+})();
+</script>
 <main class="layout">
   <section class="game-shell" aria-label="ゲーム画面">
     <div class="hud">
