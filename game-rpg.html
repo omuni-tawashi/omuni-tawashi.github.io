@@ -1385,23 +1385,32 @@ const sleep=ms=>new Promise(r=>setTimeout(r, reducedMotion?Math.min(ms,250):ms))
 function expNext(lv){ return lv*20; }
 
 /* ============================== audio ============================== */
-let audioCtx=null, soundOn=true;
+let audioCtx=null, soundOn=true, sfxGain=null;
 function ensureAudio(){
   if(!audioCtx){ try{ audioCtx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
-  if(audioCtx && audioCtx.state==="suspended") audioCtx.resume();
+  if(audioCtx && audioCtx.state!=="running"){
+    const pr=audioCtx.resume(); if(pr && pr.catch) pr.catch(()=>{});
+  }
+  if(audioCtx && !sfxGain){
+    /* a little extra level so battle effects carry on a phone speaker */
+    sfxGain=audioCtx.createGain(); sfxGain.gain.value=1.7;
+    sfxGain.connect(audioCtx.destination);
+  }
 }
 function tone(freq,dur,type,vol,delay){
-  if(!soundOn || !audioCtx) return;
+  if(!soundOn) return;
+  ensureAudio(); if(!audioCtx) return;
   const t=audioCtx.currentTime+(delay||0);
   const o=audioCtx.createOscillator(), g=audioCtx.createGain();
   o.type=type||"square"; o.frequency.setValueAtTime(freq,t);
   g.gain.setValueAtTime(vol||0.05,t);
   g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
-  o.connect(g); g.connect(audioCtx.destination);
+  o.connect(g); g.connect(sfxGain||audioCtx.destination);
   o.start(t); o.stop(t+dur+0.02);
 }
 function sweep(f1,f2,dur,type,vol,delay){
-  if(!soundOn || !audioCtx) return;
+  if(!soundOn) return;
+  ensureAudio(); if(!audioCtx) return;
   const t=audioCtx.currentTime+(delay||0);
   const o=audioCtx.createOscillator(), g=audioCtx.createGain();
   o.type=type||"sawtooth";
@@ -1409,7 +1418,7 @@ function sweep(f1,f2,dur,type,vol,delay){
   o.frequency.exponentialRampToValueAtTime(Math.max(30,f2),t+dur);
   g.gain.setValueAtTime(vol||0.05,t);
   g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
-  o.connect(g); g.connect(audioCtx.destination);
+  o.connect(g); g.connect(sfxGain||audioCtx.destination);
   o.start(t); o.stop(t+dur+0.02);
 }
 const sfx = {
@@ -1431,12 +1440,12 @@ const sfx = {
   win(){ [392,523,659,784,659,784,1046].forEach((f,i)=>tone(f,0.2,"square",0.045,i*0.13)); },
   lose(){ [392,370,349,311].forEach((f,i)=>tone(f,0.28,"triangle",0.06,i*0.2)); },
   stamp(){ tone(1046,0.14,"square",0.05); tone(1568,0.24,"square",0.05,0.12); },
-  onara(){ if(!soundOn||!audioCtx) return;
+  onara(){ if(!soundOn) return; ensureAudio(); if(!audioCtx) return;
     const t=audioCtx.currentTime, o=audioCtx.createOscillator(), g=audioCtx.createGain();
     o.type="sawtooth"; o.frequency.setValueAtTime(140,t);
     o.frequency.exponentialRampToValueAtTime(55,t+0.45);
     g.gain.setValueAtTime(0.09,t); g.gain.exponentialRampToValueAtTime(0.0001,t+0.5);
-    o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t+0.55); }
+    o.connect(g); g.connect(sfxGain||audioCtx.destination); o.start(t); o.stop(t+0.55); }
 };
 $("soundBtn").addEventListener("click",()=>{
   soundOn=!soundOn;
@@ -1457,6 +1466,14 @@ const BGM_TRACKS = {
     {chord:[57,60,64], bass:45, melody:[76,0,72,0,74,76,0,0]},
     {chord:[53,57,60], bass:41, melody:[77,0,76,74,72,0,74,0]},
     {chord:[55,59,62], bass:43, melody:[74,0,71,74,79,0,76,0]}
+  ]},
+  /* Emergency loop, only if a battle mp3 cannot be loaded at all
+     (e.g. a copy of the page without its assets): silence is worse. */
+  battleSynth:{ tempo:152, bars:[
+    {chord:[57,60,64], bass:45, melody:[69,72,76,72,69,72,76,79]},
+    {chord:[53,57,60], bass:41, melody:[77,76,72,76,77,79,81,79]},
+    {chord:[55,59,62], bass:43, melody:[74,79,74,79,81,79,74,71]},
+    {chord:[52,56,59], bass:40, melody:[76,71,68,71,76,79,76,71]}
   ]}
 };
 const BATTLE_BGM_FILES = {
@@ -1467,56 +1484,157 @@ const BATTLE_BGM_FILES = {
 let bgmOn=true, bgmVolume=0.7, bgmTrack="town";
 let bgmGain=null, bgmTrackGain=null, bgmTimer=null;
 let bgmStep=0, bgmNextTime=0, bgmNoiseBuf=null;
-let battleBgm=null; /* {track, el, timer, pauseTimer} */
+let battleBgm=null; /* {track, el} for the track that should be playing */
+let synthFallback=false; /* battle mp3 unreachable: use battleSynth loop */
+const battleBgmEls={}, battleBgmFailed={};
+let battleBgmPrimed=false, lastGestureAt=0;
 function isBattleBgm(name){ return Object.prototype.hasOwnProperty.call(BATTLE_BGM_FILES,name); }
-/* The battle tracks are mastered loud, so scale them down to sit
-   comfortably under the sound effects at the default slider value. */
-function battleBgmTargetVolume(){ return bgmOn ? bgmVolume*0.5 : 0; }
+/* The volume slider is hidden on phones, so a saved near-zero volume
+   would leave BGM inaudible with no way to fix it there: floor it
+   while BGM is ON. The battle tracks are mastered loud, so scale
+   them down to sit under the sound effects. */
+function effectiveBgmVolume(){ return bgmOn ? Math.max(bgmVolume,0.25) : 0; }
+function battleBgmTargetVolume(){ return effectiveBgmVolume()*0.55; }
+/* One persistent element per track, created and primed inside a user
+   gesture (see unlockAudioFromGesture). A fresh element created at
+   battle start can be refused by mobile autoplay rules even though
+   the town theme and effects (WebAudio) play fine. */
+function battleBgmEl(track){
+  if(!battleBgmEls[track]){
+    const el=new Audio();
+    el.loop=true; el.preload="auto"; el.volume=0;
+    el.src=BATTLE_BGM_FILES[track];
+    el.addEventListener("playing",()=>{ el.dataset.playedOnce="1"; });
+    el.addEventListener("ended",()=>{ /* loop=true should prevent this */
+      if(bgmOn && bgmTrack===track && battleBgm && battleBgm.el===el){
+        try{ el.currentTime=0; }catch(e){}
+        const pr=el.play(); if(pr) pr.catch(()=>{});
+      }
+    });
+    el.addEventListener("error",()=>{
+      battleBgmFailed[track]=true;
+      if(bgmOn && bgmTrack===track && !synthFallback) startSynthBattleFallback();
+    },true);
+    battleBgmEls[track]=el;
+  }
+  return battleBgmEls[track];
+}
 function fadeBattleEl(b,to,ms,done){
   const el=b.el, from=el.volume, t0=performance.now();
-  clearInterval(b.timer); b.timer=null;
+  /* the timer lives on the element: the same pooled element can be
+     faded out by stopBattleBgm and back in by a new battle, and the
+     old fade must not pause it mid-battle */
+  clearInterval(el._fadeTimer); el._fadeTimer=null;
   if(ms<=0){ el.volume=to; if(done) done(); return; }
-  b.timer=setInterval(()=>{
+  el._fadeTimer=setInterval(()=>{
     const p=Math.min(1,(performance.now()-t0)/ms);
     el.volume=from+(to-from)*p;
-    if(p>=1){ clearInterval(b.timer); b.timer=null; if(done) done(); }
+    if(p>=1){ clearInterval(el._fadeTimer); el._fadeTimer=null; if(done) done(); }
   },40);
 }
-function playBattleBgm(track){
-  if(battleBgm && battleBgm.track===track){
-    const b=battleBgm;
-    clearTimeout(b.pauseTimer); b.pauseTimer=null;
-    const pr=b.el.play(); if(pr) pr.catch(()=>{});
-    fadeBattleEl(b,battleBgmTargetVolume(),700);
-    return;
-  }
-  if(battleBgm){
-    const old=battleBgm;
-    fadeBattleEl(old,0,450,()=>{ old.el.pause(); old.el.removeAttribute("src"); old.el.load(); });
-  }
-  const el=new Audio(BATTLE_BGM_FILES[track]);
-  el.loop=true; el.preload="auto"; el.volume=0;
-  battleBgm={track:track, el:el, timer:null, pauseTimer:null};
-  const pr=el.play();
-  if(pr) pr.catch(()=>{
-    /* Autoplay was refused (no user gesture yet): retry on next tap. */
-    document.addEventListener("pointerdown",()=>{
-      if(battleBgm && battleBgm.el===el && bgmOn && bgmTrack===track) el.play().catch(()=>{});
-    },{once:true});
+function tryPlayBattleEl(b){
+  const el=b.el;
+  el.muted=false;
+  let pr;
+  try{ pr=el.play(); }catch(e){ pr=null; }
+  if(pr) pr.catch(err=>{
+    if(el.error || (err && err.name==="NotSupportedError")){
+      battleBgmFailed[b.track]=true;
+      if(bgmOn && bgmTrack===b.track && !synthFallback) startSynthBattleFallback();
+    }
+    /* NotAllowedError etc.: unlockAudioFromGesture retries on the
+       next tap anywhere, and the watchdog below retries too. */
   });
-  fadeBattleEl(battleBgm,battleBgmTargetVolume(),900);
+}
+function playBattleBgm(track){
+  ensureAudio();
+  if(battleBgmFailed[track]){ startSynthBattleFallback(); return; }
+  synthFallback=false;
+  if(battleBgm && battleBgm.track!==track){
+    const old=battleBgm;
+    fadeBattleEl(old,0,450,()=>{
+      if(!(battleBgm && battleBgm.el===old.el)) old.el.pause();
+    });
+  }
+  const el=battleBgmEl(track);
+  battleBgm={track:track, el:el};
+  const target=battleBgmTargetVolume();
+  if(el.paused) tryPlayBattleEl(battleBgm);
+  if(el._fadeTimer || Math.abs(el.volume-target)>0.02)
+    fadeBattleEl(battleBgm,target,el.volume>0?500:900);
 }
 function stopBattleBgm(){
   if(!battleBgm) return;
   const b=battleBgm; battleBgm=null;
-  clearTimeout(b.pauseTimer);
-  fadeBattleEl(b,0,550,()=>{ b.el.pause(); b.el.removeAttribute("src"); b.el.load(); });
+  fadeBattleEl(b,0,550,()=>{
+    if(battleBgm && battleBgm.el===b.el) return; /* a new battle took it */
+    b.el.pause();
+    try{ b.el.currentTime=0; }catch(e){} /* next battle starts at the top */
+  });
 }
 function pauseBattleBgm(){
   if(!battleBgm) return;
   const b=battleBgm;
   fadeBattleEl(b,0,250,()=>{ if(!bgmOn || document.hidden) b.el.pause(); });
 }
+function startSynthBattleFallback(){
+  synthFallback=true;
+  ensureAudio(); if(!audioCtx) return;
+  bgmInit();
+  fadeSynthBgm(1,0.4);
+  if(!bgmTimer){
+    bgmStep=0; bgmNextTime=audioCtx.currentTime+0.06;
+    bgmTimer=setInterval(bgmScheduler,90);
+  } else if(bgmNextTime<audioCtx.currentTime){
+    bgmStep=0; bgmNextTime=audioCtx.currentTime+0.06;
+  }
+  bgmScheduler();
+}
+/* Every tap / click / key: resume the AudioContext (autoplay rules)
+   and, if a battle track should be audible but is not, start it.
+   The first gesture also primes all three battle elements with a
+   muted play/pause so later unmuted playback is allowed and the
+   files are already buffering. */
+function unlockAudioFromGesture(){
+  lastGestureAt=Date.now();
+  ensureAudio();
+  if(!battleBgmPrimed){
+    battleBgmPrimed=true;
+    Object.keys(BATTLE_BGM_FILES).forEach(track=>{
+      const el=battleBgmEl(track);
+      if(battleBgm && battleBgm.el===el) return;
+      el.muted=true;
+      let pr; try{ pr=el.play(); }catch(e){ pr=null; }
+      const done=()=>{
+        if(battleBgm && battleBgm.el===el){ el.muted=false; return; }
+        try{ el.pause(); el.currentTime=0; }catch(e){}
+        el.muted=false; el.volume=0;
+        delete el.dataset.playedOnce; /* muted priming does not count */
+      };
+      if(pr) pr.then(done).catch(err=>{
+        if(el.error || (err && err.name==="NotSupportedError"))
+          battleBgmFailed[track]=true;
+        done();
+      }); else done();
+    });
+  }
+  if(bgmOn && (isBattleBgm(bgmTrack) || (S && S.started))) startBgm();
+}
+["pointerdown","touchend","click","keydown"].forEach(ev=>
+  document.addEventListener(ev,unlockAudioFromGesture,true));
+/* Watchdog: if the battle element stalls or gets paused behind our
+   back mid-battle, bring it back (only once it has played before or
+   the player tapped recently, so we never fight autoplay rules). */
+setInterval(()=>{
+  if(!bgmOn || document.hidden || synthFallback) return;
+  if(!isBattleBgm(bgmTrack) || !battleBgm) return;
+  const el=battleBgm.el;
+  if(el.paused && (el.dataset.playedOnce || Date.now()-lastGestureAt<6000))
+    tryPlayBattleEl(battleBgm);
+  const target=battleBgmTargetVolume();
+  if(!el.paused && !el._fadeTimer && Math.abs(el.volume-target)>0.05)
+    fadeBattleEl(battleBgm,target,400);
+},1200);
 function fadeSynthBgm(to,seconds){
   if(!audioCtx || !bgmTrackGain) return;
   const t=audioCtx.currentTime, g=bgmTrackGain.gain;
@@ -1531,9 +1649,10 @@ function bgmInit(){
   comp.threshold.value=-18; comp.ratio.value=6;
   comp.connect(audioCtx.destination);
   bgmGain=audioCtx.createGain();
-  bgmGain.gain.value=bgmOn?bgmVolume*0.9:0;
+  bgmGain.gain.value=effectiveBgmVolume()*0.9;
   bgmGain.connect(comp);
   bgmTrackGain=audioCtx.createGain();
+  bgmTrackGain.gain.value=(isBattleBgm(bgmTrack)&&!synthFallback)?0.0001:1;
   bgmTrackGain.connect(bgmGain);
   bgmNoiseBuf=audioCtx.createBuffer(1,audioCtx.sampleRate,audioCtx.sampleRate);
   const d=bgmNoiseBuf.getChannelData(0);
@@ -1541,10 +1660,15 @@ function bgmInit(){
 }
 function startBgm(){
   ensureAudio();
-  if(isBattleBgm(bgmTrack)){ if(bgmOn) playBattleBgm(bgmTrack); return; }
+  if(isBattleBgm(bgmTrack)){
+    if(!bgmOn) return;
+    if(synthFallback || battleBgmFailed[bgmTrack]) startSynthBattleFallback();
+    else playBattleBgm(bgmTrack);
+    return;
+  }
   if(!audioCtx) return;
   bgmInit();
-  if(audioCtx.state==="suspended") audioCtx.resume();
+  fadeSynthBgm(1,0.4);
   if(bgmTimer) return;
   bgmStep=0;
   bgmNextTime=audioCtx.currentTime+0.06;
@@ -1552,11 +1676,13 @@ function startBgm(){
   bgmScheduler();
 }
 function bgmScheduler(){
-  if(!audioCtx || !bgmTimer || isBattleBgm(bgmTrack)) return;
+  if(!audioCtx || !bgmTimer) return;
+  if(isBattleBgm(bgmTrack) && !synthFallback) return;
+  const track=isBattleBgm(bgmTrack)?"battleSynth":bgmTrack;
   if(bgmNextTime < audioCtx.currentTime) bgmNextTime=audioCtx.currentTime+0.06;
-  const stepDur=60/BGM_TRACKS[bgmTrack].tempo/2; /* eighth notes */
+  const stepDur=60/BGM_TRACKS[track].tempo/2; /* eighth notes */
   while(bgmNextTime < audioCtx.currentTime+0.28){
-    bgmScheduleStep(bgmTrack,bgmStep,bgmNextTime,stepDur);
+    bgmScheduleStep(track,bgmStep,bgmNextTime,stepDur);
     bgmNextTime+=stepDur;
     bgmStep=(bgmStep+1)%32;
   }
@@ -1565,10 +1691,12 @@ function setBgmTrack(name){
   if(bgmTrack===name){ if(bgmOn) startBgm(); return; }
   bgmTrack=name;
   if(isBattleBgm(name)){
-    fadeSynthBgm(0,0.35);
+    synthFallback=false;
+    if(bgmOn && !battleBgmFailed[name]) fadeSynthBgm(0,0.35);
     if(bgmOn) playBattleBgm(name); else stopBattleBgm();
     return;
   }
+  synthFallback=false;
   stopBattleBgm();
   bgmStep=0;
   if(audioCtx) bgmNextTime=Math.max(bgmNextTime,audioCtx.currentTime+0.15);
@@ -1610,19 +1738,25 @@ function bgmKick(time,vol){
 }
 function bgmScheduleStep(track,step,time,stepDur){
   const bar=BGM_TRACKS[track].bars[step>>3], s=step%8;
+  if(track==="battleSynth"){
+    if(s%2===0) bgmKick(time,0.16);
+    else bgmNoise(time,0.04,0.028,7000,"highpass");
+    bgmNote(bar.bass,time,stepDur*0.95,"sawtooth",0.05,900,0.01);
+  }
   if(s===0) bar.chord.forEach(m=>{           /* soft pad */
     bgmNote(m,time,stepDur*8.4,"triangle",0.017,1800,0.35);
     bgmNote(m+12,time,stepDur*8.4,"sine",0.008,1800,0.35);
   });
-  if(bar.melody[s]) bgmNote(bar.melody[s],time,stepDur*1.9,"triangle",0.075,2600,0.02);
+  if(bar.melody[s]) bgmNote(bar.melody[s],time,stepDur*1.9,
+    track==="battleSynth"?"square":"triangle",track==="battleSynth"?0.045:0.075,2600,0.02);
   if(s===0||s===4) bgmNote(bar.bass,time,stepDur*2.4,"sine",0.095,700,0.02);
   if(s===6) bgmNote(bar.bass+7,time,stepDur*1.8,"sine",0.06,700,0.02);
   if(s===3||s===6) bgmNote(bar.chord[s%3]+24,time,stepDur*1.3,"sine",0.02,4200,0.01);
 }
 function applyBgmVolume(){
   if(bgmGain && audioCtx)
-    bgmGain.gain.setTargetAtTime(bgmOn?bgmVolume*0.9:0,audioCtx.currentTime,0.08);
-  if(battleBgm && bgmOn && !battleBgm.el.paused)
+    bgmGain.gain.setTargetAtTime(effectiveBgmVolume()*0.9,audioCtx.currentTime,0.08);
+  if(battleBgm && bgmOn && !synthFallback && !battleBgm.el.paused)
     fadeBattleEl(battleBgm,battleBgmTargetVolume(),120);
 }
 $("bgmBtn").addEventListener("click",()=>{
@@ -1642,8 +1776,10 @@ document.addEventListener("visibilitychange",()=>{
     if(audioCtx) audioCtx.suspend();
     pauseBattleBgm();
   } else {
-    if(audioCtx && (bgmOn||soundOn)) audioCtx.resume();
-    if(bgmOn && isBattleBgm(bgmTrack)) playBattleBgm(bgmTrack);
+    if(audioCtx && (bgmOn||soundOn)){
+      const pr=audioCtx.resume(); if(pr && pr.catch) pr.catch(()=>{});
+    }
+    if(bgmOn) startBgm();
   }
 });
 
@@ -5071,6 +5207,7 @@ function rematchLevel(trainer){
   return Math.max(byCount,byPlayer,trainer.partner.lv+2);
 }
 function startBattle(trainer,rematch){
+  ensureAudio();
   setBgmTrack(trainer.boss?"lastBoss":trainer.final?"boss":"battle");
   S.mode="battle";
   S.battleToken++;
